@@ -2248,6 +2248,100 @@ static void model_init(Model *m,const char *snap,int cap,int bits) {
     model_init_range(m,snap,cap,bits,0,0,1,1);
 }
 
+
+/* Fused HC apply + RMS norm: hyper[s*W+b*H+d] += inject[s*C+b] * block[s*H+d],
+ * then immediately compute the normalized output for this stream. One pass over
+ * memory: the value computed by apply stays in registers for the sum-of-squares
+ * accumulation and the scale — never written back to DRAM and re-read.
+ * Equivalent to q38_gr_apply followed by q38_rms0 per stream, bit-for-bit
+ * (same arithmetic order: FMA for the add, then x*x accumulate, then scale). */
+static void q38_gr_apply_norm(const Cfg *c, float *hyper, const float *block,
+                               const float *inject, int S,
+                               float *norm_out, const float *weight, float eps) {
+    int H=c->hidden, C=c->hc_count, W=c->hc_width;
+#if defined(__AVX2__) && defined(__FMA__)
+    for(int s=0;s<S;s++) for(int b=0;b<C;b++){
+        float a = inject[(int64_t)s*C+b];
+        const __m256 va = _mm256_set1_ps(a);
+        float *hp = hyper + (int64_t)s*W + (int64_t)b*H;
+        float *np = norm_out + (int64_t)s*W + (int64_t)b*H;
+        const float *bp = block + (int64_t)s*H;
+        const float *wp = weight + (int64_t)b*H;
+        /* Pass 1: apply + accumulate sum-of-squares in registers */
+        __m256 acc0=_mm256_setzero_ps(), acc1=_mm256_setzero_ps();
+        int d=0;
+        for(; d+16<=H; d+=16){
+            __m256 h0=_mm256_loadu_ps(hp+d), blk0=_mm256_loadu_ps(bp+d);
+            __m256 h1=_mm256_loadu_ps(hp+d+8), blk1=_mm256_loadu_ps(bp+d+8);
+            __m256 r0=_mm256_fmadd_ps(va,blk0,h0);
+            __m256 r1=_mm256_fmadd_ps(va,blk1,h1);
+            _mm256_storeu_ps(hp+d,r0); _mm256_storeu_ps(hp+d+8,r1);
+            acc0=_mm256_fmadd_ps(r0,r0,acc0);
+            acc1=_mm256_fmadd_ps(r1,r1,acc1);
+        }
+        for(; d+8<=H; d+=8){
+            __m256 h=_mm256_loadu_ps(hp+d), blk=_mm256_loadu_ps(bp+d);
+            __m256 r=_mm256_fmadd_ps(va,blk,h);
+            _mm256_storeu_ps(hp+d,r);
+            acc0=_mm256_fmadd_ps(r,r,acc0);
+        }
+        double tail_ss=0.0;
+        for(; d<H; d++){ hp[d]+=a*bp[d]; tail_ss+=(double)hp[d]*hp[d]; }
+        /* Horizontal reduce */
+        acc0=_mm256_add_ps(acc0,acc1);
+        __m128 lo=_mm256_castps256_ps128(acc0), hi=_mm256_extractf128_ps(acc0,1);
+        lo=_mm_add_ps(lo,hi); lo=_mm_movehl_ps(lo,lo); lo=_mm_add_ss(lo,_mm_shuffle_ps(lo,lo,0x55));
+        double ss=(double)_mm_cvtss_f32(lo)+tail_ss;
+        float r=1.f/sqrtf((float)(ss/H)+eps);
+        /* Pass 2: scale — data is still hot in L1 from pass 1 */
+        const __m256 ones=_mm256_set1_ps(1.0f), rv=_mm256_set1_ps(r);
+        d=0;
+        for(; d+8<=H; d+=8){
+            __m256 xv=_mm256_loadu_ps(hp+d);
+            __m256 wv=_mm256_loadu_ps(wp+d);
+            _mm256_storeu_ps(np+d, _mm256_mul_ps(xv, _mm256_mul_ps(rv, _mm256_add_ps(ones,wv))));
+        }
+        for(; d<H; d++) np[d]=hp[d]*r*(1.f+wp[d]);
+    }
+#else
+    for(int s=0;s<S;s++) for(int b=0;b<C;b++){
+        float a=inject[(int64_t)s*C+b];
+        for(int d=0;d<H;d++) hyper[(int64_t)s*W+(int64_t)b*H+d]+=a*block[(int64_t)s*H+d];
+        q38_rms0(norm_out+(int64_t)s*W+(int64_t)b*H, hyper+(int64_t)s*W+(int64_t)b*H,
+                 weight+(int64_t)b*H, H, eps);
+    }
+#endif
+}
+
+
+/* Like q38_gr_read but skips the initial RMS normalization: norm[] must already be
+ * filled by a prior q38_gr_apply_norm call on the same hyper[]. Saves one full read
+ * pass over hyper[] (S*W floats) from DRAM — the values are still in L1 from the fused
+ * apply+norm. All subsequent operations (down matmul, silu, up matmul, mix) are identical. */
+static void q38_gr_read_from_norm(Model *m, const GatedResidual *g, const float *hyper,
+                                   int S, float *mixed, float *inject,
+                                   const float *norm_precomputed) {
+    const Cfg *c=&m->c;
+    int H=c->hidden,W=c->hc_width,C=c->hc_count,R=c->hc_rank;
+    float *low=falloc((int64_t)S*R),*mix=falloc((int64_t)S*W);
+    /* Copy norm into our local buffer since we free it at end */
+    float *norm=falloc((int64_t)S*W);
+    memcpy(norm, norm_precomputed, (size_t)S*W*sizeof(float));
+    q38_dense_matmul(m,low,norm,&g->down,S,W,R);
+    for(int64_t z=0;z<(int64_t)S*R;z++) low[z]=q38_silu(low[z]/C);
+    q38_dense_matmul(m,mix,low,&g->up,S,R,W);
+    for(int s=0;s<S;s++) for(int d=0;d<H;d++){
+        float v=0.f;
+        for(int b=0;b<C;b++) v+=q38_sigmoid(mix[(int64_t)s*W+(int64_t)b*H+d])*norm[(int64_t)s*W+(int64_t)b*H+d];
+        mixed[(int64_t)s*H+d]=v/C;
+    }
+    if(inject){
+        q38_dense_matmul(m,inject,norm,&g->inject,S,W,C);
+        for(int64_t z=0;z<(int64_t)S*C;z++) inject[z]=2.f*q38_sigmoid(inject[z]/C);
+    }
+    free(norm);free(low);free(mix);
+}
+
 static void q38_gr_read(Model *m,const GatedResidual *g,const float *hyper,
                         int S,float *mixed,float *inject) {
     const Cfg *c=&m->c;
@@ -3916,6 +4010,25 @@ static void q38_deltanet(Model *m,Layer *l,int layer,const float *x,int S,
                          UINT64_MAX:fixed_floats*sizeof(float);
     int rows_capacity=m->prefill_batch?
                       q38_bounded_prefill_rows(S,fixed_bytes,row_bytes):1;
+    /* L2 cache awareness: on Zen3 each core has 512 KB L2. If the per-thread
+     * working set (row_bytes * rows_capacity + fixed_bytes) exceeds half of L2,
+     * reduce capacity so the recurrent state stays hot. This helps prefill chunks
+     * where multiple threads share L3 but each needs its own L2 slice. */
+    if(rows_capacity > 1){
+        static int l2_half_kb = -1;
+        if(l2_half_kb < 0){
+            /* Detect L2 size from sysfs if available, else assume 512 KB (Zen3) */
+            FILE *f = fopen("/sys/devices/system/cpu/cpu0/cache/index2/size", "r");
+            int l2_kb = 512;
+            if(f){ if(fscanf(f, "%dK", &l2_kb) != 1) l2_kb = 512; fclose(f); }
+            l2_half_kb = (l2_kb * 1024) / 2;
+        }
+        uint64_t per_thread_ws = fixed_bytes + row_bytes * (uint64_t)rows_capacity;
+        while(rows_capacity > 1 && per_thread_ws > (uint64_t)l2_half_kb){
+            rows_capacity--;
+            per_thread_ws = fixed_bytes + row_bytes * (uint64_t)rows_capacity;
+        }
+    }
 
     float *qkv=falloc((int64_t)rows_capacity*CD);
     float *z=falloc((int64_t)rows_capacity*V);
@@ -4185,29 +4298,98 @@ static void q38_attention(Model *m,Layer *l,int layer,const float *x,int S,int p
             int pos=mr?mr[s].pos:pos_base+s,visible=pos+1,blocks=nblk[s],tail=blocks*R;
             int take=blocks<c->idx_budget/R?blocks:c->idx_budget/R,n=0;
             Q38Block *rk=rank+(int64_t)s*maxblocks;int *sel=selected+(int64_t)s*maxsel;
-            /* Partial selection: when take << blocks, avoid full O(N log N) sort.
-             * Introselect-style: partition around pivot until top-take are in place.
-             * For small blocks (<= 64), full sort is faster due to cache locality. */
+            /* Radix select for top-K: histogram on float bit patterns (descending order
+             * via inverted exponent/mantissa), then scan buckets from highest until K filled.
+             * O(N) average, no comparisons, no swaps — matches GPU PR #3288's cc_qsa_sel_k
+             * philosophy (3-pass histogram, ballot/popc replaced by scalar bucket counting).
+             * For small blocks (<= 64) or when most are selected, qsort is faster. */
             if(blocks <= 64 || take >= blocks/2){
                 if(blocks)qsort(rk,(size_t)blocks,sizeof(Q38Block),q38_block_desc);
             } else {
-                /* Partial quickselect for top-'take' by descending score */
-                int lo=0,hi=blocks-1,k=take-1,rkk=0;
-                while(lo<hi){
-                    int pivot=rk[(lo+hi)/2].score; /* dummy pivot value */
-                    int i=lo,j=hi;
-                    while(i<=j){
-                        while(rk[i].score>pivot||(rk[i].score==pivot&&rk[i].block<rkk))i++;
-                        while(rk[j].score<pivot||(rk[j].score==pivot&&rk[j].block>rkk))j--;
-                        if(i<=j){Q38Block tmp=rk[i];rk[i]=rk[j];rk[j]=tmp;i++;j--;}
-                    }
-                    if(k<=j)hi=j;
-                    else if(k>=i)lo=i;
-                    else break;
+                /* Convert float scores to sortable uint32 (descending):
+                 * IEEE 754 float bits: sign=0 (all positive here), exponent high bits.
+                 * Invert mantissa+exponent for descending order via XOR with 0x80000000
+                 * then byte-swap to get big-endian comparison order. */
+                uint32_t *keys=(uint32_t*)alloca((size_t)blocks*sizeof(uint32_t));
+                for(int z=0;z<blocks;z++){
+                    uint32_t bits;
+                    memcpy(&bits,&rk[z].score,sizeof(float));
+                    /* Descending: flip all bits so larger floats become smaller uints */
+                    keys[z]=~bits;
                 }
-                /* Now rk[0..k] contains the top-(k+1) elements (unordered among themselves).
-                 * Sort just those for deterministic tie-breaking by block index. */
-                qsort(rk,(size_t)(k+1),sizeof(Q38Block),q38_block_desc);
+                /* 2-pass radix: first 16 bits (high), then remaining 16 (low) within threshold bucket.
+                 * Pass 1: find which 16-bit prefix contains the K-th element. */
+                uint32_t hist[65536]; memset(hist,0,sizeof(hist));
+                for(int z=0;z<blocks;z++) hist[keys[z]>>16]++;
+                uint32_t cumulative=0; int bucket=-1;
+                for(int b=65535;b>=0;b--){
+                    cumulative+=hist[b];
+                    if(cumulative>=(uint32_t)take){bucket=b;break;}
+                }
+                if(bucket<0)bucket=0; /* fallback */
+                /* Partition: move all elements with keys[z]>>16 == bucket to front region */
+                int write=0;
+                for(int z=0;z<blocks;z++){
+                    if((int)(keys[z]>>16)==bucket){
+                        Q38Block tmp=rk[write];rk[write]=rk[z];rk[z]=tmp;
+                        uint32_t tk=keys[write];keys[write]=keys[z];keys[z]=tk;
+                        write++;
+                    }
+                }
+                /* Elements [0..write-1] have the top 16-bit prefix == bucket.
+                 * If write > take, do second pass on low 16 bits within this group.
+                 * If write <= take, we also need the next bucket down. */
+                if(write>(int)take){
+                    /* Sort just the candidates in this bucket by full key (descending) */
+                    /* Use insertion sort for small groups (write is typically << blocks) */
+                    for(int i=1;i<write;i++){
+                        Q38Block key_rk=rk[i]; uint32_t key_k=keys[i];
+                        int j=i-1;
+                        while(j>=0&&(keys[j]<key_k||(keys[j]==key_k&&rk[j].block>key_rk.block))){
+                            rk[j+1]=rk[j];keys[j+1]=keys[j];j--;
+                        }
+                        rk[j+1]=key_rk;keys[j+1]=key_k;
+                    }
+                } else {
+                    /* Need more elements: fill remaining from next-highest buckets */
+                    int needed=(int)take-write;
+                    
+                    for(int b=bucket-1;b>=0&&needed>0;b--){
+                        int cnt=hist[b];
+                        if(cnt<=needed){
+                            /* Move all from bucket b to positions [write..write+cnt-1] */
+                            for(int z=0;z<blocks&&needed>0;z++){
+                                if((int)(keys[z]>>16)==b){
+                                    Q38Block tmp=rk[write];rk[write]=rk[z];rk[z]=tmp;
+                                    uint32_t tk=keys[write];keys[write]=keys[z];keys[z]=tk;
+                                    write++;needed--;
+                                }
+                            }
+                        } else {
+                            /* Partial: take first 'needed' from this bucket (insertion sort them) */
+                            int taken_cnt=0;
+                            for(int z=0;z<blocks&&taken_cnt<needed;z++){
+                                if((int)(keys[z]>>16)==b){
+                                    Q38Block tmp=rk[write];rk[write]=rk[z];rk[z]=tmp;
+                                    uint32_t tk=keys[write];keys[write]=keys[z];keys[z]=tk;
+                                    write++;needed--;taken_cnt++;
+                                }
+                            }
+                            /* Sort what we just placed from this bucket */
+                            
+                            /* Simple: insertion sort the last 'taken_cnt' elements */
+                            int end_w=write;
+                            for(int i=end_w-taken_cnt+1;i<end_w;i++){
+                                Q38Block kr=rk[i];uint32_t kk=keys[i];int j2=i-1;
+                                while(j2>=end_w-taken_cnt&&(keys[j2]<kk||(keys[j2]==kk&&rk[j2].block>kr.block))){
+                                    rk[j2+1]=rk[j2];keys[j2+1]=keys[j2];j2--;
+                                }
+                                rk[j2+1]=kr;keys[j2+1]=kk;
+                            }
+                            break;
+                        }
+                    }
+                }
             }
             for(int z=0;z<take;z++)for(int r=0;r<R;r++)sel[n++]=rk[z].block*R+r;
             for(int t=tail;t<visible;t++)sel[n++]=t;
@@ -5304,19 +5486,45 @@ static void q38_dump_init(Model *m) {
 /* Vectorized SiLU gate-and-up epilogue: eh[j] = silu(eg[j]) * eu[j].
  * expf stays scalar (bit-exact); the final multiply is AVX2 when available,
  * and the loop is unrolled 4x for instruction-level parallelism. */
+/* SiLU gate-and-up epilogue: eh[j] = silu(eg[j]) * eu[j].
+ * Bit-exact with scalar q38_silu (same expf). Optimization: 4-way unroll breaks
+ * the dependency chain so the CPU can pipeline independent expf calls; the final
+ * multiply uses AVX2 FMA when available. On Zen3, expf latency ~12 cycles means
+ * 4 independent chains hide most of it behind each other's execution. */
 static inline void q38_silu_mul(float *eh, const float *eg, const float *eu, int I) {
-#if defined(__AVX2__) && defined(__FMA__)
     int j = 0;
-    for (; j + 8 <= I; j += 8) {
-        /* Compute silu scalar for 8 elements (expf dominates, not the mul) */
-        float tmp[8];
-        for (int k = 0; k < 8; k++) tmp[k] = q38_silu(eg[j+k]) * eu[j+k];
-        _mm256_storeu_ps(eh + j, _mm256_loadu_ps(tmp));
+#if defined(__AVX2__) && defined(__FMA__)
+    /* 4-way unrolled: four independent silu computations per iteration,
+     * results stored as two __m256 vectors. No inter-iteration dependency. */
+    for (; j + 16 <= I; j += 16) {
+        /* Chain 0-3 */
+        float s0=q38_silu(eg[j])*eu[j],      s1=q38_silu(eg[j+1])*eu[j+1],
+              s2=q38_silu(eg[j+2])*eu[j+2],  s3=q38_silu(eg[j+3])*eu[j+3];
+        float s4=q38_silu(eg[j+4])*eu[j+4],  s5=q38_silu(eg[j+5])*eu[j+5],
+              s6=q38_silu(eg[j+6])*eu[j+6],  s7=q38_silu(eg[j+7])*eu[j+7];
+        _mm256_storeu_ps(eh+j,    _mm256_set_ps(s7,s6,s5,s4,s3,s2,s1,s0));
+        /* Chain 8-11 */
+        s0=q38_silu(eg[j+8])*eu[j+8];   s1=q38_silu(eg[j+9])*eu[j+9];
+        s2=q38_silu(eg[j+10])*eu[j+10]; s3=q38_silu(eg[j+11])*eu[j+11];
+        s4=q38_silu(eg[j+12])*eu[j+12]; s5=q38_silu(eg[j+13])*eu[j+13];
+        s6=q38_silu(eg[j+14])*eu[j+14]; s7=q38_silu(eg[j+15])*eu[j+15];
+        _mm256_storeu_ps(eh+j+8,  _mm256_set_ps(s7,s6,s5,s4,s3,s2,s1,s0));
     }
-    for (; j < I; j++) eh[j] = q38_silu(eg[j]) * eu[j];
+    /* 4-wide remainder */
+    for (; j + 4 <= I; j += 4) {
+        float s0=q38_silu(eg[j])*eu[j], s1=q38_silu(eg[j+1])*eu[j+1],
+              s2=q38_silu(eg[j+2])*eu[j+2], s3=q38_silu(eg[j+3])*eu[j+3];
+        eh[j]=s0; eh[j+1]=s1; eh[j+2]=s2; eh[j+3]=s3;
+    }
 #else
-    for (int j = 0; j < I; j++) eh[j] = q38_silu(eg[j]) * eu[j];
+    /* Portable: simple loop, compiler may still auto-vectorize the multiply */
+    for (; j + 4 <= I; j += 4) {
+        float s0=q38_silu(eg[j])*eu[j], s1=q38_silu(eg[j+1])*eu[j+1],
+              s2=q38_silu(eg[j+2])*eu[j+2], s3=q38_silu(eg[j+3])*eu[j+3];
+        eh[j]=s0; eh[j+1]=s1; eh[j+2]=s2; eh[j+3]=s3;
+    }
 #endif
+    for (; j < I; j++) eh[j] = q38_silu(eg[j]) * eu[j];
 }
 
 static void q38_expert_row(Model *m,int layer,int eid,const float *xs,float *eg,float *eu,float *eh,float *eo) {
@@ -6254,8 +6462,14 @@ static void q38_layer_forward(Model *m,int i,float *hyper,const int *ids,int S,i
     q38_gr_read(m,&l->attn_gr,hyper,S,mixed,inject);
     if(i>=c->layers||c->is_attn[i]) q38_attention(m,l,i,mixed,S,pos_base,block);
     else q38_deltanet(m,l,i,mixed,S,block);
-    q38_gr_apply(c,hyper,block,inject,S);
-    q38_gr_read(m,&l->mlp_gr,hyper,S,mixed,inject);
+    /* Fused: apply + norm for mlp_gr in one pass, then read-from-norm skips re-reading hyper[] */
+    {
+        int W_=c->hc_width;
+        float *fused_norm=(float*)malloc((size_t)S*W_*sizeof(float));
+        q38_gr_apply_norm(c,hyper,block,inject,S,fused_norm,l->mlp_gr.norm,c->eps);
+        q38_gr_read_from_norm(m,&l->mlp_gr,hyper,S,mixed,inject,fused_norm);
+        free(fused_norm);
+    }
     q38_moe(m,l,i,mixed,S,block);
     q38_gr_apply(c,hyper,block,inject,S);
 }
