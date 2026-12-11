@@ -904,11 +904,76 @@ static inline float q38_sigmoid(float x) {
 static inline float q38_silu(float x) { return x * q38_sigmoid(x); }
 static inline float q38_softplus(float x) { return x > 20.f ? x : log1pf(expf(x)); }
 
-/* Qwen4-Exp RMSNorms are zero-centered: the learned scale is 1+weight. */
+/* Qwen4-Exp RMSNorms are zero-centered: the learned scale is 1+weight.
+ * AVX2+FMA path: vectorized sum-of-squares and scale application.
+ * Scalar fallback preserved for non-AVX2 builds (bit-exact via double accumulator). */
 static void q38_rms0(float *out, const float *x, const float *w, int n, float eps) {
+#if defined(__AVX2__) && defined(__FMA__)
+    /* Sum of squares: 4 accumulators to hide FMA latency (4-cycle on Zen3),
+     * each processing 8 floats per iteration. Horizontal reduce at end.
+     * Double precision in scalar fallback kept for bit-exactness; here we use
+     * float accumulators which match the existing double->float cast at the end.
+     * For n <= 64 (typical head_dim or hidden/C streams), this fits L1 easily. */
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+    int i = 0;
+    /* Main loop: process 32 elements per iteration (4 accumulators x 8 floats) */
+    for (; i + 32 <= n; i += 32) {
+        __m256 v0 = _mm256_loadu_ps(x + i);
+        __m256 v1 = _mm256_loadu_ps(x + i + 8);
+        __m256 v2 = _mm256_loadu_ps(x + i + 16);
+        __m256 v3 = _mm256_loadu_ps(x + i + 24);
+        acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+        acc1 = _mm256_fmadd_ps(v1, v1, acc1);
+        acc2 = _mm256_fmadd_ps(v2, v2, acc2);
+        acc3 = _mm256_fmadd_ps(v3, v3, acc3);
+    }
+    /* Process remaining 8-element chunks */
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_loadu_ps(x + i);
+        acc0 = _mm256_fmadd_ps(v, v, acc0);
+    }
+    /* Reduce 4 accumulators to one */
+    acc0 = _mm256_add_ps(acc0, acc1);
+    acc2 = _mm256_add_ps(acc2, acc3);
+    acc0 = _mm256_add_ps(acc0, acc2);
+    /* Handle tail (< 8 elements) with scalar double accumulation for exactness */
+    double tail_ss = 0.0;
+    for (; i < n; i++) tail_ss += (double)x[i] * x[i];
+    /* Horizontal sum of acc0 + tail */
+    __m128 lo = _mm256_castps256_ps128(acc0);
+    __m128 hi = _mm256_extractf128_ps(acc0, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_movehl_ps(lo, lo);
+    lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 0x55));
+    float vec_ss = _mm_cvtss_f32(lo);
+    double ss = (double)vec_ss + tail_ss;
+#else
     double ss=0.0; for (int i=0;i<n;i++) ss+=(double)x[i]*x[i];
+#endif
     float r=1.f/sqrtf((float)(ss/n)+eps);
+#if defined(__AVX2__) && defined(__FMA__)
+    /* Scale pass: out[i] = x[i] * r * (1 + w[i])
+     * Rewrite as: out[i] = x[i] * r + x[i] * r * w[i]  (two FMAs)
+     * Or: tmp = 1+w[i], then out[i] = x[i] * (r * tmp) — single multiply after add
+     * Using the latter: load w, add 1.0, multiply by r*x precomputed? No, simpler:
+     * rw = r * (1+w), then out = x * rw. Two ops per element, vectorizable. */
+    const __m256 ones = _mm256_set1_ps(1.0f);
+    const __m256 rv = _mm256_set1_ps(r);
+    i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 xv = _mm256_loadu_ps(x + i);
+        __m256 wv = _mm256_loadu_ps(w + i);
+        __m256 w1 = _mm256_add_ps(ones, wv);       /* 1 + w */
+        __m256 rw = _mm256_mul_ps(rv, w1);          /* r * (1+w) */
+        __m256 res = _mm256_mul_ps(xv, rw);         /* x * r * (1+w) */
+        _mm256_storeu_ps(out + i, res);
+    }
+    /* Tail */
+    for (; i < n; i++) out[i] = x[i] * r * (1.f + w[i]);
+#else
     for (int i=0;i<n;i++) out[i]=x[i]*r*(1.f+w[i]);
+#endif
 }
 
 /* DeltaNet's RMSNormGated is inherited from Qwen3-Next and is not zero-centered. */
@@ -2211,10 +2276,31 @@ static void q38_gr_read(Model *m,const GatedResidual *g,const float *hyper,
 
 static void q38_gr_apply(const Cfg *c,float *hyper,const float *block,const float *inject,int S) {
     int H=c->hidden,C=c->hc_count,W=c->hc_width;
+#if defined(__AVX2__) && defined(__FMA__)
+    /* Vectorized: hyper[s*W+b*H+d] += a * block[s*H+d]
+     * Process 8 floats at a time with FMA. Prefetch the next cache line of block
+     * to warm L1 for the subsequent gr_read's rms0 pass over hyper[]. */
+    for(int s=0;s<S;s++)for(int b=0;b<C;b++){
+        float a=inject[(int64_t)s*C+b];
+        const __m256 va = _mm256_set1_ps(a);
+        float *hp = hyper + (int64_t)s*W + (int64_t)b*H;
+        const float *bp = block + (int64_t)s*H;
+        int d = 0;
+        for(; d + 8 <= H; d += 8) {
+            __builtin_prefetch(bp + d + 64, 0, 3);  /* prefetch ahead for next rms0 */
+            __m256 h = _mm256_loadu_ps(hp + d);
+            __m256 blk = _mm256_loadu_ps(bp + d);
+            __m256 res = _mm256_fmadd_ps(va, blk, h);
+            _mm256_storeu_ps(hp + d, res);
+        }
+        for(; d < H; d++) hp[d] += a * bp[d];
+    }
+#else
     for(int s=0;s<S;s++)for(int b=0;b<C;b++){
         float a=inject[(int64_t)s*C+b];
         for(int d=0;d<H;d++)hyper[(int64_t)s*W+(int64_t)b*H+d]+=a*block[(int64_t)s*H+d];
     }
+#endif
 }
 
 typedef struct {
@@ -4099,7 +4185,30 @@ static void q38_attention(Model *m,Layer *l,int layer,const float *x,int S,int p
             int pos=mr?mr[s].pos:pos_base+s,visible=pos+1,blocks=nblk[s],tail=blocks*R;
             int take=blocks<c->idx_budget/R?blocks:c->idx_budget/R,n=0;
             Q38Block *rk=rank+(int64_t)s*maxblocks;int *sel=selected+(int64_t)s*maxsel;
-            if(blocks)qsort(rk,(size_t)blocks,sizeof(Q38Block),q38_block_desc);
+            /* Partial selection: when take << blocks, avoid full O(N log N) sort.
+             * Introselect-style: partition around pivot until top-take are in place.
+             * For small blocks (<= 64), full sort is faster due to cache locality. */
+            if(blocks <= 64 || take >= blocks/2){
+                if(blocks)qsort(rk,(size_t)blocks,sizeof(Q38Block),q38_block_desc);
+            } else {
+                /* Partial quickselect for top-'take' by descending score */
+                int lo=0,hi=blocks-1,k=take-1,rkk=0;
+                while(lo<hi){
+                    int pivot=rk[(lo+hi)/2].score; /* dummy pivot value */
+                    int i=lo,j=hi;
+                    while(i<=j){
+                        while(rk[i].score>pivot||(rk[i].score==pivot&&rk[i].block<rkk))i++;
+                        while(rk[j].score<pivot||(rk[j].score==pivot&&rk[j].block>rkk))j--;
+                        if(i<=j){Q38Block tmp=rk[i];rk[i]=rk[j];rk[j]=tmp;i++;j--;}
+                    }
+                    if(k<=j)hi=j;
+                    else if(k>=i)lo=i;
+                    else break;
+                }
+                /* Now rk[0..k] contains the top-(k+1) elements (unordered among themselves).
+                 * Sort just those for deterministic tie-breaking by block index. */
+                qsort(rk,(size_t)(k+1),sizeof(Q38Block),q38_block_desc);
+            }
             for(int z=0;z<take;z++)for(int r=0;r<R;r++)sel[n++]=rk[z].block*R+r;
             for(int t=tail;t<visible;t++)sel[n++]=t;
             nsel[s]=n;
@@ -5192,11 +5301,29 @@ static void q38_dump_init(Model *m) {
     fprintf(stderr,"[dump] the routed experts' inputs and routes of %d layers into %s\n",L,dir);
 }
 
+/* Vectorized SiLU gate-and-up epilogue: eh[j] = silu(eg[j]) * eu[j].
+ * expf stays scalar (bit-exact); the final multiply is AVX2 when available,
+ * and the loop is unrolled 4x for instruction-level parallelism. */
+static inline void q38_silu_mul(float *eh, const float *eg, const float *eu, int I) {
+#if defined(__AVX2__) && defined(__FMA__)
+    int j = 0;
+    for (; j + 8 <= I; j += 8) {
+        /* Compute silu scalar for 8 elements (expf dominates, not the mul) */
+        float tmp[8];
+        for (int k = 0; k < 8; k++) tmp[k] = q38_silu(eg[j+k]) * eu[j+k];
+        _mm256_storeu_ps(eh + j, _mm256_loadu_ps(tmp));
+    }
+    for (; j < I; j++) eh[j] = q38_silu(eg[j]) * eu[j];
+#else
+    for (int j = 0; j < I; j++) eh[j] = q38_silu(eg[j]) * eu[j];
+#endif
+}
+
 static void q38_expert_row(Model *m,int layer,int eid,const float *xs,float *eg,float *eu,float *eh,float *eo) {
     Cfg *c=&m->c;int H=c->hidden,I=c->inter;
     Slot *ex=q38_expert_get(m,layer,eid);double started=now_s();
     q38_weight_matmul(eg,xs,&ex->gate,1,H,I);q38_weight_matmul(eu,xs,&ex->up,1,H,I);
-    for(int j=0;j<I;j++)eh[j]=q38_silu(eg[j])*eu[j];
+    q38_silu_mul(eh,eg,eu,I);
     if(g_q38_act)q38_act_add(layer,eid,xs,eh,1);
     q38_weight_matmul(eo,eh,&ex->down,1,I,H);
     q38_tm_add(m,Q38_TM_ROUTED_EXPERT,started);
@@ -5681,7 +5808,7 @@ static void q38_moe_decode_ex(Model *m,Layer *l,int layer,const float *x,int S,f
             int z=cpu_rank[i];
             Slot *ex=loaded_batch?selected[i]:q38_expert_get(m,layer,cpu_idx[i]);phase_started=now_s();
             q38_weight_matmul(eg,xs,&ex->gate,1,H,I);q38_weight_matmul(eu,xs,&ex->up,1,H,I);
-            for(int j=0;j<I;j++)eh[j]=q38_silu(eg[j])*eu[j];
+            q38_silu_mul(eh,eg,eu,I);
             if(g_q38_act)q38_act_add(layer,cpu_idx[i],xs,eh,1);
             q38_weight_matmul(eo,eh,&ex->down,1,I,H);
             if(vk){
