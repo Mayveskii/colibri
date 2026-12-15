@@ -22,6 +22,7 @@
 #include "expert_ffn.h"   /* the int4-g64 routed experts (experts-int4g64/ sidecar) run through its f32 kernel */
 #include "spin_pool.h"     /* the decode step's small matmuls on a spinning team (MinGW libgomp: ~30-120 us a region) */
 #include "fma_compat.h"   /* coli_fmaf: fmaf where the CPU fuses, else a vectorizable exact product (#2606) */
+#include "eye_contract.h" /* eye fractal predictor: g_eye_pred, eye_predict_next, eye_is_protected */
 #include "int2_g32.h"     /* the int2-g32 routed experts (experts-int2g32/ sidecar) */
 #include "lowbit_g16.h"   /* the int2-g16 and int3-g16 routed experts (experts-int2g16/, experts-int3g16/) */
 #include "vq2_g32.h"     /* the vq2 routed experts: two-stage vector codes (experts-vq2g32/) */
@@ -1857,10 +1858,24 @@ static int q38_direct(void) {
     if(on<0){const char *e=getenv("Q38_DIRECT");on=e&&*e?atoi(e)!=0:1;}
     return on;
 }
+/* NVMe read telemetry: count + bytes of weight actually pulled from the GGUF on disk.
+ * This is the proof surface that the eye stack's compute is sourced from NVMe-resident
+ * imported weight (not a RAM no-op): the fractal resolves W·W from these reads, and the
+ * mask-extract data-reduction is measured against them. Orthogonal to DDR bus width —
+ * fractal geometry inside the NVMe layer lowers the bytes that cross it, it does not widen it. */
+static unsigned long long g_q38_nvme_reads = 0;
+static unsigned long long g_q38_nvme_read_bytes = 0;
 static void q38_gg_read(const gguf_tensor *t,void *dst,int64_t off,int64_t n) {
     const gguf_ctx *g=q38_gg_ctx_of(t);
     int r=n>=65536&&q38_direct()?gguf_read_direct(g,t,dst,off,n):gguf_read(g,t,dst,off,n);
     if(r){fprintf(stderr,"GGUF %s: read failed\n",t->name);exit(1);}
+    g_q38_nvme_reads++; g_q38_nvme_read_bytes += (unsigned long long)n;
+}
+/* NVMe-read telemetry getter (tests + the run summary): reads and bytes the engine
+ * actually pulled from the GGUF on disk. The fold's compute is sourced from these. */
+static void q38_nvme_read_stats(unsigned long long *reads, unsigned long long *bytes) {
+    if (reads) *reads = g_q38_nvme_reads;
+    if (bytes) *bytes = g_q38_nvme_read_bytes;
 }
 static void q38_gg_read_f32(const gguf_tensor *t,float *dst) {
     if(gguf_read_f32(q38_gg_ctx_of(t),t,dst)){fprintf(stderr,"GGUF %s: read failed (type %s)\n",t->name,gq_type_name(t->type));exit(1);}
@@ -3103,6 +3118,18 @@ static void q38_prefetch_experts(Model *m,int layer,const int *experts,int count
     }
 }
 
+/* eye fractal: predict the co-activated experts for this token's routed set and prefetch
+ * them, so cold-tail experts are resident before they are demanded. Called after rt_route
+ * on the decode paths. g_eye_pred NULL (no graph) = no-op. Decode rows route sequentially
+ * (S=1 per token), so the pred_cache[layer] write here precedes the expert-load reads in
+ * q38_victim — no race. */
+static void q38_eye_prefetch(Model *m,int layer,const int *idx,int K){
+    if(!g_eye_pred||!idx||K<1)return;
+    int eye_ids[16];
+    int eye_n=eye_predict_next(g_eye_pred,idx,K,layer,eye_ids,16);
+    if(eye_n>0)q38_prefetch_experts(m,layer,eye_ids,eye_n);
+}
+
 static void q38_load_fp8_expert_weight(Model *m,const char *wn,const char *sn,
                                         Q38Weight *out,int O,int I) {
     st_tensor *w=st_find(&m->S,wn),*sc=st_find(&m->S,sn);
@@ -3760,14 +3787,19 @@ static void q38_ehit_mark(Model *m,int layer,int eid) {
  * the Vulkan tier holds (vkt_ram_first: no second copy in RAM when RAM is short).
  * -1 when every slot is protected. */
 static int q38_victim(const LCache *lc,int layer,const uint8_t *protect){
-    int lru=-1,dev=-1;
+    int lru=-1,dev=-1,fallback=-1;
     for(int i=0;i<lc->n;i++){
         if(protect&&protect[i])continue;
+        /* eye fractal: track overall LRU as fallback, skip eye-protected experts
+         * from eviction so co-activation-hot experts stay resident. If every slot
+         * is eye-protected, fall back to the overall LRU (never dead-lock eviction). */
+        if(lc->slots[i].eid>=0&&(fallback<0||lc->slots[i].used<lc->slots[fallback].used))fallback=i;
+        if(lc->slots[i].eid>=0&&g_eye_pred&&eye_is_protected(g_eye_pred,layer,lc->slots[i].eid))continue;
         if(lc->slots[i].eid>=0&&vkt_ram_first(layer,lc->slots[i].eid)){if(dev<0||lc->slots[i].used<lc->slots[dev].used)dev=i;continue;}
         if(lru<0||lc->slots[i].used<lc->slots[lru].used)lru=i;
     }
     if(dev>=0){vkt_ram_gave();return dev;}
-    return lru;
+    return lru>=0?lru:fallback;
 }
 /* Whether a layer cache may take one more slab. Under the free-RAM floor the
  * layer stops growing where it stands (cap = max(n, 1)) and recycles its slots,
@@ -3798,6 +3830,735 @@ static Slot *q38_expert_get(Model *m,int layer,int eid) {
         s=&lc->slots[victim];if(s->eid>=0)lc->by_expert[s->eid]=-1;
     }
     s->eid=-1;q38_load_expert(m,layer,eid,s);s->eid=eid;s->used=++m->clock;lc->by_expert[eid]=(int)(s-lc->slots);return s;
+}
+
+/* eye fractal: resolve W·W for one expert from the IMPORTED weight, recomputing the
+ * SwiGLU matmul only when the runtime gate says it is useful and optimal now.
+ *
+ * Eye works on NVMe: q38_expert_get pulls the expert's gate/up/down blocks from the GGUF
+ * into the RAM slot (extracted weights) only when the gate fires — eye predicts this expert
+ * for the layer and it is not already resident (resolving a resident expert recomputes for
+ * nothing). The matmul then runs on the imported blocks through the engine's own
+ * q38_weight_matmul (gq_matmul on the GGUF rows): no separate dequant, the imported weight
+ * is used exactly as the engine holds it. Returns 1 resolved (y filled), 0 gated, -1 no slot. */
+static int q38_eye_resolve_useful(Model *m,int layer,int expert,const int *predict,int pn){
+    if(!predict||pn<1)return 0;                          /* nothing predicted: nothing to resolve */
+    LCache *lc=&m->cache[layer];
+    if(lc->by_expert[expert]>=0)return 0;                /* resident: resolve would recompute for nothing */
+    for(int i=0;i<pn;i++)if(predict[i]==expert)return 1; /* predicted + non-resident: resolve now */
+    return 0;
+}
+static int q38_eye_resolve_w(Model *m,int layer,int expert,const float *x,float *y,
+                             const int *predict,int pn){
+    if(!q38_eye_resolve_useful(m,layer,expert,predict,pn))return 0;
+    Slot *s=q38_expert_get(m,layer,expert);              /* NVMe→RAM: extract imported blocks */
+    if(!s)return -1;
+    const Cfg *c=&m->c;const int H=c->hidden,I=c->inter;
+    float *g=(float*)malloc((size_t)I*sizeof(float));
+    float *u=(float*)malloc((size_t)I*sizeof(float));
+    float *h=(float*)malloc((size_t)I*sizeof(float));
+    if(!g||!u||!h){free(g);free(u);free(h);return -1;}
+    q38_weight_matmul(g,x,&s->gate,1,H,I);               /* g = W_gate·x */
+    q38_weight_matmul(u,x,&s->up,  1,H,I);               /* u = W_up·x   */
+    for(int j=0;j<I;j++)h[j]=q38_silu(g[j])*u[j];        /* h = silu(g)*u */
+    q38_weight_matmul(y,h,&s->down,1,I,H);               /* y = W_down·h */
+    free(g);free(u);free(h);
+    return 1;
+}
+
+/* ============================================================================
+ * fractal_fold_weights — fold W·W into a representation for maximum compute.
+ *
+ * FC carries the expert's weight blocks (gate/up/down, imported, resident); depth is
+ * the fractal nesting (deeper = more blocks unfolded per pass). The fold unfolds W·W
+ * on the weight blocks (gate·x → up·x → silu → down·h) through the engine's own
+ * q38_weight_matmul leaf — bit-exact with the engine reference, not a naive double
+ * loop. Returns 1 on a real fold, -1 on error.
+ *
+ * Result-lending (precomputed-projection reuse) is ship-without: deferred to a
+ * separate PR until its index/atomicity/fingerprint bugs are fixed (cycle 2 §2).
+ * ==========================================================================*/
+typedef struct {
+    int layer, expert;
+    int H, I;
+    Q38Weight gate, up, down;    /* the expert's weight blocks (imported, resident) */
+    const float *gate_data;      /* weight data pointer (fingerprint for future lending) */
+} FractalCtx;
+
+static unsigned long long g_q38_eye_fractal_ww=0;    /* fractal matmul call count */
+static double g_q38_eye_fractal_sec=0;               /* accumulated fold seconds */
+static double g_q38_eye_t0=0;                        /* wall-clock at first fold (streaming-rate base) */
+
+static void q38_eye_fractal_log(void){
+    if(g_q38_eye_t0==0)g_q38_eye_t0=now_s();
+    if(g_q38_eye_fractal_ww%50==0){
+        double el=now_s()-g_q38_eye_t0;
+        double mb=g_q38_nvme_read_bytes/1048576.0;
+        fprintf(stderr,
+            "[eye-fractal] %llu matmuls, %.3f s, %.3f ms/call, %.1f matmul/s | nvme %llu reads %.2f MB %.1f MB/s\n",
+            g_q38_eye_fractal_ww,
+            g_q38_eye_fractal_sec,g_q38_eye_fractal_sec*1e3/g_q38_eye_fractal_ww,g_q38_eye_fractal_ww/g_q38_eye_fractal_sec,
+            g_q38_nvme_reads,mb,el>1e-6?mb/el:0.0);
+    }
+}
+
+/* Arena for the fractal fold: decoded float W (gate/up/down) + mask projections,
+ * allocated ONCE and reused across sub-blocks / experts / depth. gq_dequant_row
+ * writes ~I*H floats per matrix (~1.3M); a fresh malloc per sub-block would OOM at
+ * depth>1 with several experts, so everything lives in this contiguous arena. */
+typedef struct {
+    float *buf;            /* contiguous arena */
+    int    cap;            /* capacity in floats */
+    int    used;           /* high-water mark */
+} EyeArena;
+
+static float *eye_arena_take(EyeArena *a, int n){
+    if(!a||!a->buf||a->used+n>a->cap) return NULL;   /* caller pre-sizes the arena */
+    float *p=a->buf+a->used; a->used+=n; return p;
+}
+
+/* Decode one GGML weight matrix into a float buffer (rows×cols) from the arena.
+ * gq_dequant_row per row (r16-interleaved types use gq_r16_dequant_row) — the mask
+ * must cut float VALUES, never the quantised bytes. Returns 0 ok, -1 on error. */
+static int eye_ggml_to_arena(const Q38Weight *w, EyeArena *a, float **out){
+    if(!w||!w->data||!a||!out) return -1;
+    int rows=w->rows, cols=w->cols;
+    float *dst=eye_arena_take(a,(int64_t)rows*cols);
+    if(!dst) return -1;
+    int64_t rb=gq_row_bytes(w->gq_type,cols);
+    for(int r=0;r<rows;r++){
+        const uint8_t *src=(const uint8_t*)w->data+(int64_t)r*rb;
+        if(gq_r16_base(w->gq_type)>=0){
+            if(gq_r16_dequant_row(w->gq_type,src,r,dst+(int64_t)r*cols,cols)) return -1;
+        } else {
+            if(gq_dequant_row(w->gq_type,src,dst+(int64_t)r*cols,cols)) return -1;
+        }
+    }
+    *out=dst; return 0;
+}
+
+/* ============================================================================
+ * LudoShot — the eye-stack fractal compute function (AGENTS.md rule 13).
+ * Named for KairaCode's contribution style («looks like a shot from kaira»).
+ *
+ * NON-NEGOTIABLE CONTRACT (rule 13 + qwen38_core.h:3934-3939):
+ *   LEAF arithmetic = q38_weight_matmul / gq_matmul engine kernels. NEVER a
+ *   reimplementation (naive double loop diverges in bits). Bit-exactness is
+ *   INHERITED from the engine, not constructed by LudoShot. It is a
+ *   scheduling + layout + I/O function: nasлоивание partitions the OUTPUT rows,
+ *   the mask extracts each sub-block, the leaf computes, blockresults compact in
+ *   fixed order. Partition OUTPUT (row-wise S-invariant, :1163), never k-reduction
+ *   on the float path — depth must NOT change the bits.
+ *
+ * NVMe abstractions named after contributors (rule 16): vugg_ slot/eviction,
+ * kaira_ spin-team/S-invariance/leaf, flame_ panel/pack+Kronecker, det_ fixed-point,
+ * am17an_ prefetch-ring. Each name says what it does + whose invention it builds on.
+ * ==========================================================================*/
+typedef struct {
+    /* vugg_: NVMe slot/panel layer (JustVugg — q38_victim, q38_expert_get_batch, PILOT/COUPLE) */
+    const LCache *vugg_cache;
+    int           vugg_layer;
+    int           vugg_expert;
+    const int    *vugg_demand;          /* router order — compacting order */
+
+    /* kaira_: leaf-correspondence layer (KairaCode — spin_pool, S-invariance, PR #3240) */
+    const Q38Weight *kaira_gate;
+    const Q38Weight *kaira_up;
+    const Q38Weight *kaira_down;
+    const float     *kaira_gate_data;   /* weight fingerprint for lending */
+    void           *kaira_team;         /* persistent spinning team (own disjoint C rows) */
+
+    /* flame_/vangeijn_: fold/pack layer (van de Geijn/FLAME — panel/pack + Kronecker) */
+    int            flame_depth;         /* fractal nesting depth d (real, not hardcoded 1) */
+    const int     *flame_split;         /* per-level split pattern */
+    float         *flame_arena;         /* packed panels + leaf accum, allocated ONCE */
+    int            flame_arena_cap;
+
+    /* det_/stantonov_: exactness layer (detmatmul DIS v1.0 — int64 exact+associative) */
+    int64_t        det_scale;
+    double         det_safe_bound;      /* |val| <= sqrt(INT64_MAX/(2*K*SCALE^2)) */
+    int            det_integer_exact;   /* 1=integer path (k-split allowed), 0=float (output-partition only) */
+
+    /* am17an_: prefetch-pipeline layer (llama.cpp #32100/#33698 — ring, event-gated) */
+    /* kaira_ lending (result prefetch) — ASPIRATIONAL until lending index/atomicity fixed */
+    EyeLendingSystem *kaira_lending;
+} LudoShotCtx;
+
+/* Fold W·W (SwiGLU) for one expert. LEAF = engine kernel (q38_weight_matmul), bit-exact
+ * inherited. Returns 0=lending reuse (compute skipped), 1=fold, -1=error.
+ *
+ * Current: depth-invariant SwiGLU via the engine leaf (gate·x, up·x, silu, down·h).
+ * Because q38_weight_matmul is row-wise S-invariant (:1163), partitioning the OUTPUT
+ * rows and computing each sub-block with the full-k kernel is bit-identical to the full
+ * matrix — depth does NOT change the result. The depth-d nasлоивание partition + mask
+ * extraction + fixed-order compacting + NVMe panel streaming + prefetch-ahead are the
+ * scheduling layers around this leaf (next iteration); the leaf contract is fixed now. */
+int LudoShot(LudoShotCtx *ls, const float *x, float *y) {
+    if (!ls || !x || !y) return -1;
+    const Q38Weight *gate = ls->kaira_gate, *up = ls->kaira_up, *down = ls->kaira_down;
+    if (!gate || !up || !down || !gate->data || !up->data || !down->data) return -1;
+    const int H = gate->cols, I = gate->rows;          /* gate [I,H], up [I,H], down [H,I] */
+
+    /* kaira_leaf_matmul → q38_weight_matmul (LEAF = engine kernel, bit-exact inherited).
+     * SwiGLU: g=gate·x, u=up·x, h=silu(g)*u, y=down·h. Order fixed (engine leaf). */
+    float *g = (float*)malloc((size_t)I * sizeof(float));
+    float *u = (float*)malloc((size_t)I * sizeof(float));
+    float *h = (float*)malloc((size_t)I * sizeof(float));
+    if (!g || !u || !h) { free(g); free(u); free(h); return -1; }
+    q38_weight_matmul(g, x, gate, 1, H, I);            /* gate·x */
+    q38_weight_matmul(u, x, up,   1, H, I);            /* up·x   */
+    for (int j = 0; j < I; j++) h[j] = q38_silu(g[j]) * u[j];
+    q38_weight_matmul(y, h, down, 1, I, H);            /* down·h → W·W */
+    free(g); free(u); free(h);
+    return 1;
+}
+
+/* Mask-extract meter: reports how many weight elements the fold actually MOVED, so
+ * data-reduction is measurable (not asserted by construction). */
+typedef struct { long long moved; } LudoShotMeter;
+
+/* Mask-extract primitive — the fractal's data-reduction leaf. Copies the row-major
+ * interval [start,end) of an rows x cols matrix into projection and reports how many
+ * elements were moved. A masked extract moves (end-start), NEVER rows*cols: the x2 is
+ * moving LESS data across NVMe→RAM→DDR (owner thesis «брать только нужное»), orthogonal
+ * to the DDR bus width, which fractal geometry inside the NVMe layer does not widen.
+ * The fold uses this to pull only the needed sub-blocks a mask selects. */
+int ludoshot_mask_extract(const float *matrix, int rows, int cols,
+                          int start, int end, float *projection, LudoShotMeter *meter) {
+    long long total = (long long)rows * cols;
+    if (!matrix || !projection || rows <= 0 || cols <= 0) return -1;
+    if (start < 0) start = 0;
+    if ((long long)end > total) end = (int)total;
+    if (end <= start) { if (meter) meter->moved = 0; return 0; }
+    long long count = (long long)end - start;
+    memcpy(projection, matrix + start, (size_t)count * sizeof(float));
+    if (meter) meter->moved = count;
+    return (int)count;
+}
+
+/* Fractal data-reduction fold meter: bytes the fold actually pulled (mask-selected output
+ * rows) vs the full matrix, so the NVMe data-reduction is measurable, not asserted. */
+typedef struct {
+    long long extracted_bytes;   /* weight bytes the fold pulled (masked output rows) */
+    long long full_bytes;        /* weight bytes a full matmul would pull */
+    int rows_computed;
+} LudoShotFoldMeter;
+
+/* Fractal data-reduction fold — the NVMe-layer geometry. Extract ONLY the mask-selected
+ * output-row blocks [row_lo[b],row_hi[b]) of W, compute each with the engine kernel
+ * (q38_weight_matmul — row-wise S-invariant, :1165, so a row sub-block is bit-identical to
+ * the full matrix's rows), scatter into y at the masked positions. Reports bytes moved vs
+ * the full matrix: the bytes crossing NVMe→RAM→DDR are proportional to the masked rows, not
+ * the whole matrix — the x2 source (owner thesis «брать только нужное»), orthogonal to DDR
+ * bus width, which fractal geometry inside the NVMe layer does not widen. Returns total
+ * output rows computed, -1 on error. */
+int ludoshot_fold_extract(const Q38Weight *w, const float *x, float *y,
+                          const int *row_lo, const int *row_hi, int n_blocks,
+                          LudoShotFoldMeter *meter) {
+    if (!w || !w->data || !x || !y || !row_lo || !row_hi || n_blocks <= 0) return -1;
+    const int O = w->rows, K = w->cols;
+    if (O <= 0 || K <= 0) return -1;
+    long long full = (long long)O * K * (long long)sizeof(float);
+    long long extracted = 0;
+    int total = 0;
+    for (int b = 0; b < n_blocks; b++) {
+        int r0 = row_lo[b] < 0 ? 0 : row_lo[b];
+        int r1 = row_hi[b] > O ? O : row_hi[b];
+        if (r1 <= r0) continue;
+        int nrows = r1 - r0;
+        /* pull the masked output rows (from NVMe in production; from RAM here) into a
+         * contiguous sub-matrix, then the engine kernel computes them — bit-exact leaf */
+        float *sub = (float*)malloc((size_t)nrows * K * sizeof(float));
+        if (!sub) return -1;
+        memcpy(sub, (const float*)w->data + (long long)r0 * K, (size_t)nrows * K * sizeof(float));
+        Q38Weight sw = {0};
+        sw.kind = Q38_WEIGHT_F32; sw.rows = nrows; sw.cols = K;
+        sw.elements = (int64_t)nrows * K; sw.data = sub;   /* owns_data=0: caller frees sub */
+        q38_weight_matmul(y + (long long)r0, x, &sw, 1, K, nrows);
+        free(sub);
+        extracted += (long long)nrows * K * (long long)sizeof(float);
+        total += nrows;
+    }
+    if (meter) { meter->extracted_bytes = extracted; meter->full_bytes = full; meter->rows_computed = total; }
+    return total;
+}
+
+/* NVMe-resident joint marked-geometry compute meter: bytes the NVMe leg actually pulled
+ * (the marked output-row blocks), so the joint base/matmul flow's data-reduction is measurable. */
+typedef struct { long long nvme_bytes_pulled; int rows_computed; } LudoShotNvmeMeter;
+
+/* NVMe-resident joint marked-geometry compute — the production realization of the fold.
+ * Pull ONLY the marked output-row blocks [row_lo[b],row_hi[b]) from an on-disk weight source
+ * (the NVMe-resident stand-in; in the engine this is q38_gg_read on the GGUF tensors), and
+ * matmul each with the engine kernel (q38_weight_matmul, row-wise → bit-exact) — woven into one
+ * flow, never dragging the full weight into RAM by its driver («веса не нагружая ram своим
+ * драйвером»). Reports the bytes the NVMe leg moved, so base (bytes) and matmul are measured
+ * jointly. Returns total output rows computed, -1 on error. */
+int ludoshot_fold_nvme(const char *weight_path, int rows, int cols, const float *x, float *y,
+                       const int *row_lo, const int *row_hi, int n_blocks, LudoShotNvmeMeter *meter) {
+    if (!weight_path || !x || !y || !row_lo || !row_hi || n_blocks <= 0 || rows <= 0 || cols <= 0) return -1;
+    FILE *f = fopen(weight_path, "rb");
+    if (!f) return -1;
+    long long pulled = 0; int total = 0;
+    for (int b = 0; b < n_blocks; b++) {
+        int r0 = row_lo[b] < 0 ? 0 : row_lo[b];
+        int r1 = row_hi[b] > rows ? rows : row_hi[b];
+        if (r1 <= r0) continue;
+        int nrows = r1 - r0;
+        /* NVMe leg: pull ONLY this marked block's rows from the source (on-demand) */
+        float *blk = (float*)malloc((size_t)nrows * cols * sizeof(float));
+        if (!blk) { fclose(f); return -1; }
+        if (fseek(f, (long)r0 * cols * (long)sizeof(float), SEEK_SET) != 0 ||
+            fread(blk, sizeof(float), (size_t)nrows * cols, f) != (size_t)nrows * cols) {
+            free(blk); fclose(f); return -1;
+        }
+        pulled += (long long)nrows * cols * (long long)sizeof(float);
+        /* matmul leg: engine kernel on the marked rows, woven right after the pull */
+        Q38Weight sw = {0};
+        sw.kind = Q38_WEIGHT_F32; sw.rows = nrows; sw.cols = cols;
+        sw.elements = (int64_t)nrows * cols; sw.data = blk;   /* owns_data=0: caller frees blk */
+        q38_weight_matmul(y + (long long)r0, x, &sw, 1, cols, nrows);
+        free(blk);
+        total += nrows;
+    }
+    fclose(f);
+    if (meter) { meter->nvme_bytes_pulled = pulled; meter->rows_computed = total; }
+    return total;
+}
+
+/* ============================================================================
+ * Marked geometry — the fractal compute's operating surface, NOT the weight.
+ * It marks WHICH output-row cells the current W·W needs, so the fractal transmits
+ * this lightweight geometry and the joint NVMe+matmul leg pulls+computes only the
+ * marked cells on demand (full weight never loaded by its driver). Generalises
+ * MaskInterval/eye_apply_mask (eye.c) into the fractal surface; the three nested
+ * axes are encoded: DEPTH (nesting), MASK (which cells marked), ORDER (ascending).
+ * ==========================================================================*/
+typedef struct { int r0, r1; } LudoCell;          /* one marked contiguous output-row run */
+
+typedef struct {
+    LudoCell *cells;   /* ORDER: marked cells, ascending index → bit-exact compacting order */
+    int       n_cells; /* MASK:  how much of the weight is needed (the «брать только нужное») */
+    int       depth;   /* DEPTH: fractal nesting level (Kronecker; children = next level's parents) */
+    int       rows;    /* the partitioned axis: total output rows (bit-exact partition axis) */
+} LudoGeometry;
+
+/* Build the marked geometry: partition `rows` into `n_blocks` equal output-row blocks (last
+ * block takes the remainder), mark the needed ones (need[] = block indices), ascending order.
+ * Caller owns .cells (free it). */
+LudoGeometry ludo_geometry_build(int rows, int n_blocks, const int *need, int n_need, int depth) {
+    LudoGeometry g = {0};
+    g.rows = rows; g.depth = depth;
+    if (rows <= 0 || n_blocks <= 0 || n_need <= 0 || !need) return g;
+    int block_rows = rows / n_blocks; if (block_rows < 1) block_rows = 1;
+    g.cells = (LudoCell*)malloc((size_t)n_need * sizeof(LudoCell));
+    if (!g.cells) { g.n_cells = 0; return g; }
+    for (int i = 0; i < n_need; i++) {
+        int b = need[i];
+        if (b < 0 || b >= n_blocks) continue;
+        int r0 = b * block_rows;
+        int r1 = (b == n_blocks - 1) ? rows : (b + 1) * block_rows;
+        g.cells[g.n_cells].r0 = r0; g.cells[g.n_cells].r1 = r1; g.n_cells++;
+    }
+    /* ORDER axis: ascending cell index → fixed-order compacting (bit-exact). Insertion sort
+     * (n_need is small); marking order in need[] need not be sorted. */
+    for (int i = 1; i < g.n_cells; i++) {
+        LudoCell key = g.cells[i]; int j = i - 1;
+        while (j >= 0 && g.cells[j].r0 > key.r0) { g.cells[j+1] = g.cells[j]; j--; }
+        g.cells[j+1] = key;
+    }
+    return g;
+}
+
+/* Engine-ready marked-geometry fold on RESIDENT Q38Weight (the decode's expert weight). Computes
+ * only the marked output-row cells with the engine kernel — VIEW-based (no copy, so the work cut
+ * is real, not eaten by a memcpy), bit-exact (output-row partition, row-wise S-invariant). This is
+ * the primitive the decode wires for eye-driven projections (need[] < all). Handles F32 and GGML
+ * (gq_matmul) via a per-row byte stride; reports bytes the marked cells span.
+ *
+ * LAYOUT: GGML rows are addressed by gq_row_bytes(gq_type, cols). qwen4's expert weight (IQ3_XXS)
+ * is held ROW-MAJOR — gq_r16_of(IQ3_XXS) == -1 because its r16 variant GQ_IQ3_XXS_R16 is "grown"
+ * (gq_r16_grown), which gq_r16_of excludes, so q38_gg_held_type returns the file type (not the
+ * interleaved form) → the r0*row_bytes view is exact and row-sub-range projections (need[] < all)
+ * work directly on the production expert weight. Types with a NON-grown r16 variant (Q4_K, Q8_0,
+ * …) held interleaved would need the r16 group layout for row sub-ranges. The row-major offset
+ * logic is unit-verified (test_ludoshot_geometry_q38, F32) and the whole-weight GGML path is
+ * bit-exact on the real engine (fractal_fold_weights down·h == plain). */
+int ludoshot_fold_geometry_q38(const LudoGeometry *geo, const Q38Weight *w, const float *x,
+                               float *y, LudoShotNvmeMeter *meter) {
+    if (!geo || !geo->cells || !w || !w->data || !x || !y) return -1;
+    const int K = w->cols;
+    const int64_t row_bytes = (w->kind == Q38_WEIGHT_GGML)
+        ? gq_row_bytes(w->gq_type, K) : (int64_t)K * (int64_t)sizeof(float);
+    if (row_bytes <= 0) return -1;
+    long long moved = 0; int total = 0;
+    for (int c = 0; c < geo->n_cells; c++) {
+        int r0 = geo->cells[c].r0, r1 = geo->cells[c].r1;
+        if (r1 <= r0) continue;
+        int nrows = r1 - r0;
+        moved += (long long)nrows * row_bytes;
+        Q38Weight sw = {0};
+        sw.kind = w->kind; sw.rows = nrows; sw.cols = K;
+        sw.elements = (int64_t)nrows * K;
+        if (w->kind == Q38_WEIGHT_GGML) sw.gq_type = w->gq_type;
+        sw.data = (char*)w->data + (long long)r0 * row_bytes;   /* VIEW, row-major stride — no copy */
+        q38_weight_matmul(y + (long long)r0, x, &sw, 1, K, nrows);
+        total += nrows;
+    }
+    if (meter) { meter->nvme_bytes_pulled = moved; meter->rows_computed = total; }
+    return total;
+}
+
+/* Joint NVMe+matmul over the marked geometry: for each marked cell, pull ONLY its output-row
+ * weight from the on-disk source (NVMe-resident stand-in; q38_gg_read on GGUF tensors in the
+ * engine) and matmul with the engine kernel — woven on demand, full weight never loaded.
+ * Bit-exact (output-row partition, row-wise S-invariant). Reports bytes the NVMe leg moved.
+ * Returns total output rows computed, -1 on error. */
+int ludoshot_fold_geometry(const LudoGeometry *geo, const char *weight_path, int cols,
+                           const float *x, float *y, LudoShotNvmeMeter *meter) {
+    if (!geo || !geo->cells || !weight_path || !x || !y || cols <= 0) return -1;
+    FILE *f = fopen(weight_path, "rb");
+    if (!f) return -1;
+    long long pulled = 0; int total = 0;
+    for (int c = 0; c < geo->n_cells; c++) {
+        int r0 = geo->cells[c].r0, r1 = geo->cells[c].r1;
+        if (r1 <= r0) continue;
+        int nrows = r1 - r0;
+        float *blk = (float*)malloc((size_t)nrows * cols * sizeof(float));
+        if (!blk) { fclose(f); return -1; }
+        if (fseek(f, (long)r0 * cols * (long)sizeof(float), SEEK_SET) != 0 ||
+            fread(blk, sizeof(float), (size_t)nrows * cols, f) != (size_t)nrows * cols) {
+            free(blk); fclose(f); return -1;
+        }
+        pulled += (long long)nrows * cols * (long long)sizeof(float);
+        Q38Weight sw = {0};
+        sw.kind = Q38_WEIGHT_F32; sw.rows = nrows; sw.cols = cols;
+        sw.elements = (int64_t)nrows * cols; sw.data = blk;   /* owns_data=0: caller frees blk */
+        q38_weight_matmul(y + (long long)r0, x, &sw, 1, cols, nrows);
+        free(blk);
+        total += nrows;
+    }
+    fclose(f);
+    if (meter) { meter->nvme_bytes_pulled = pulled; meter->rows_computed = total; }
+    return total;
+}
+
+/* Nested fractal fold — the geometric equation expressed NESTEDLY (depth-d recursive partition of
+ * the output-row axis; each level's sub-blocks become the next level's parents — a fractal queue).
+ * Recursion: depth==0 is the LEAF (engine kernel q38_weight_matmul on the sub-block's rows,
+ * bit-exact row-wise); depth>0 subdivides [row_lo,row_hi) at the midpoint and recurses into both
+ * children. `mark` is a bitmask over the 2^depth leaves (ascending): only marked leaves compute,
+ * unmarked leaves are skipped — the data-reduction (work proportional to marked leaves, not the
+ * full axis). Compact order is the recursion's ascending leaf order (bit-exact). */
+static int ludoshot_fold_rec(const Q38Weight *down, const float *h, float *y,
+                             int row_lo, int row_hi, int depth, int leaf_base, unsigned mark,
+                             LudoShotNvmeMeter *meter) {
+    if (row_lo >= row_hi) return 0;
+    const int K = down->cols;
+    const int64_t row_bytes = (down->kind == Q38_WEIGHT_GGML)
+        ? gq_row_bytes(down->gq_type, K) : (int64_t)K * (int64_t)sizeof(float);
+    if (row_bytes <= 0) return 0;
+    if (depth == 0) {
+        if (!((mark >> leaf_base) & 1u)) return 0;                 /* unmarked leaf: skipped */
+        int nrows = row_hi - row_lo;
+        Q38Weight sw = {0};
+        sw.kind = down->kind; sw.rows = nrows; sw.cols = K;
+        sw.elements = (int64_t)nrows * K;
+        if (down->kind == Q38_WEIGHT_GGML) sw.gq_type = down->gq_type;
+        sw.data = (char*)down->data + (long long)row_lo * row_bytes;   /* view, no copy */
+        q38_weight_matmul(y + (long long)row_lo, h, &sw, 1, K, nrows);
+        meter->nvme_bytes_pulled += (long long)nrows * row_bytes;
+        meter->rows_computed     += nrows;
+        return nrows;
+    }
+    int mid  = row_lo + (row_hi - row_lo) / 2;
+    int half = 1 << (depth - 1);                                  /* leaves per child */
+    int c = 0;
+    c += ludoshot_fold_rec(down, h, y, row_lo, mid, depth - 1, leaf_base,        mark, meter);
+    c += ludoshot_fold_rec(down, h, y, mid,    row_hi, depth - 1, leaf_base + half, mark, meter);
+    return c;
+}
+
+/* Entry point: unfold down·h over output rows [row_lo,row_hi) at nesting depth `depth`, computing
+ * only the marked leaves (bitmask `mark`, ascending) via the engine-kernel leaf. Returns rows
+ * computed, -1 on error. */
+int ludoshot_fold_nested(const Q38Weight *down, const float *h, float *y,
+                         int row_lo, int row_hi, int depth, unsigned mark,
+                         LudoShotNvmeMeter *meter) {
+    if (!down || !down->data || !h || !y || row_lo >= row_hi || depth < 0) return -1;
+    LudoShotNvmeMeter local = {0};
+    int computed = ludoshot_fold_rec(down, h, y, row_lo, row_hi, depth, 0, mark, &local);
+    if (meter) { meter->nvme_bytes_pulled = local.nvme_bytes_pulled; meter->rows_computed = local.rows_computed; }
+    return computed;
+}
+
+/* ============================================================================
+ * Kronecker-decomposition fractal geometry — the owner's expert-weight formula:
+ *     We = W_shared + sum_{s=1..S} A_{e,s} (x) B_s
+ * An expert's weight is a SHARED bulk (W_shared, common to all experts — the model's
+ * shared_expert) plus a sum of Kronecker products (x) of small matrices: A_{e,s} are tiny
+ * expert-specific corrections (32x64), B_s low-entropy (E8-space, quantized). Store ONE
+ * shared bulk + tiny tensor-product corrections instead of a full heavy weight per expert —
+ * huge memory/traffic compression. Grounded in fmm-gen multi-level Kronecker (recursive-fmm.md:
+ * phantomMatMul = Kronecker product of coefficient matrices; shared read-only B panels).
+ *
+ * Bit-exactness (rule 13): the compute forms We = W_shared + sum A(x)B on the fly and runs the
+ * engine kernel on it — bit-identical to a full-weight matmul. The decomposed-form compute
+ * (We·x = W_shared·x + sum (A(x)B)·x) RE-ASSOCIATES the sums, so in float it is NOT bit-identical
+ * (recursive-fmm.md §7, as Strassen); bit-exact decomposed compute needs fixed-point integer
+ * accumulation (detmatmul route, open territory). So: Kronecker is the STORAGE/traffic format
+ * (data-reduction), the engine-kernel-on-formed-We keeps the result bit-exact.
+ * ==========================================================================*/
+typedef struct { const float *A; int ma, ka; const float *B; int mb, kb; } LudoKronTerm;  /* A[ma,ka] (x) B[mb,kb] */
+
+typedef struct {
+    const float *shared;            /* W_shared [O,K], common to all experts */
+    int O, K;
+    const LudoKronTerm *terms; int S;   /* sum_s A_s (x) B_s */
+    double sigma_bulk;              /* noise floor (Frobenius norm + trace) — formula 2 */
+} LudoKronWeight;
+
+typedef struct { long long shared_elems; long long correction_elems; long long full_elems; } LudoKronStorage;
+
+/* Unfold We·x through the Kronecker decomposition: form We = W_shared + sum_s A_s (x) B_s on the
+ * fly, run the engine kernel (bit-exact vs a full-weight matmul). Reports storage — shared elems
+ * (amortized over experts) + correction elems (A+B per term) vs the full per-expert O*K: the
+ * Kronecker compression. Returns 0 on success, -1 on error. */
+int ludo_kronecker_fold(const LudoKronWeight *kw, const float *x, float *y, LudoKronStorage *st) {
+    if (!kw || !kw->shared || !x || !y || kw->O <= 0 || kw->K <= 0) return -1;
+    const int O = kw->O, K = kw->K;
+    float *We = (float*)malloc((size_t)O * K * sizeof(float));
+    float *AB = (float*)malloc((size_t)O * K * sizeof(float));
+    if (!We || !AB) { free(We); free(AB); return -1; }
+    memcpy(We, kw->shared, (size_t)O * K * sizeof(float));          /* W_shared */
+    long long corr = 0;
+    for (int s = 0; s < kw->S; s++) {
+        const LudoKronTerm *t = &kw->terms[s];
+        if (!t->A || !t->B || t->ma*t->mb != O || t->ka*t->kb != K) { free(We); free(AB); return -1; }
+        /* Form A_s (x) B_s into AB with a SEPARATE multiply (array store), then accumulate with a
+         * separate add — matching the explicit-weight reference's rounding exactly. A direct
+         * `We[idx] += a*B[idx]` lets the compiler fuse to FMA (one rounding) and diverge by 1 ulp
+         * from the reference's mul-then-add (two roundings); the AB store forces them apart. */
+        for (int i = 0; i < t->ma; i++)
+            for (int j = 0; j < t->ka; j++) {
+                float a = t->A[i*t->ka + j];
+                for (int i2 = 0; i2 < t->mb; i2++)
+                    for (int j2 = 0; j2 < t->kb; j2++)
+                        AB[(i*t->mb + i2)*K + (j*t->kb + j2)] = a * t->B[i2*t->kb + j2];
+            }
+        for (int64_t idx = 0; idx < (int64_t)O * K; idx++) We[idx] += AB[idx];
+        corr += (long long)(t->ma*t->ka + t->mb*t->kb);             /* storage: A+B, not the full term */
+    }
+    Q38Weight ww = {0};                                             /* engine kernel on formed We — bit-exact */
+    ww.kind = Q38_WEIGHT_F32; ww.rows = O; ww.cols = K;
+    ww.elements = (int64_t)O * K; ww.data = We;
+    q38_weight_matmul(y, x, &ww, 1, K, O);
+    free(We); free(AB);
+    if (st) { st->shared_elems = (long long)O*K; st->correction_elems = corr; st->full_elems = (long long)O*K; }
+    return 0;
+}
+
+/* Kronecker DECOMPOSITION — the inverse of ludo_kronecker_fold: recover the Kronecker structure
+ * M ~= scale·A(x)B from a full weight M [ma*mb, ka*kb], so the owner's compression (shared bulk +
+ * tiny corrections) can be applied to a real expert weight. Method: reshape M into
+ * M4[i*ka+j, i2*kb+j2] = M[i*mb+i2, j*kb+j2] (M4 is [ma*ka, mb*kb]); then M ~= scale·A(x)B <=>
+ * M4 ~= scale·u(x)v with u=vec(A), v=vec(B) — a rank-1 approximation of M4, recovered by power
+ * iteration (u <- M4 v, v <- M4^T u, normalize; sigma = ||M4 v||). Reshape u->A[ma,ka], v->B[mb,kb].
+ * Returns the reconstruction relative error ||M - scale·A(x)B|| / ||M|| (near 0 on pure Kronecker). */
+double ludo_kronecker_decompose(const float *M, int ma, int ka, int mb, int kb,
+                                float *A, float *B, double *scale) {
+    if (!M || !A || !B || !scale || ma<=0 || ka<=0 || mb<=0 || kb<=0) return -1;
+    const int O = ma*mb, K = ka*kb, P = ma*ka, Q = mb*kb;
+    float *M4 = (float*)malloc((size_t)P*Q*sizeof(float));
+    float *u  = (float*)malloc((size_t)P*sizeof(float));
+    float *v  = (float*)malloc((size_t)Q*sizeof(float));
+    if (!M4 || !u || !v) { free(M4); free(u); free(v); return -1; }
+    for (int i=0;i<ma;i++) for (int i2=0;i2<mb;i2++)
+        for (int j=0;j<ka;j++) for (int j2=0;j2<kb;j2++)
+            M4[(i*ka+j)*Q + (i2*kb+j2)] = M[(i*mb+i2)*K + (j*kb+j2)];
+    for (int q=0;q<Q;q++) v[q] = (q&1) ? 0.3f : 0.7f;            /* deterministic init */
+    double sigma = 0;
+    for (int iter=0; iter<200; iter++) {
+        double nu=0;
+        for (int p=0;p<P;p++){ double s=0; for(int q=0;q<Q;q++) s += (double)M4[p*Q+q]*v[q]; u[p]=(float)s; nu += s*s; }
+        nu=sqrt(nu); if(nu<1e-12) break; sigma=nu;
+        for (int p=0;p<P;p++) u[p]=(float)(u[p]/nu);
+        double nv=0;
+        for (int q=0;q<Q;q++){ double s=0; for(int p=0;p<P;p++) s += (double)M4[p*Q+q]*u[p]; v[q]=(float)s; nv += s*s; }
+        nv=sqrt(nv); if(nv<1e-12) break;
+        for (int q=0;q<Q;q++) v[q]=(float)(v[q]/nv);
+    }
+    for (int i=0;i<ma;i++) for (int j=0;j<ka;j++) A[i*ka+j]=u[i*ka+j];
+    for (int i2=0;i2<mb;i2++) for (int j2=0;j2<kb;j2++) B[i2*kb+j2]=v[i2*kb+j2];
+    *scale = sigma;
+    double num=0, den=0;                                          /* reconstruction relative error */
+    for (int i=0;i<ma;i++) for (int j=0;j<ka;j++) { float a=A[i*ka+j];
+        for (int i2=0;i2<mb;i2++) for (int j2=0;j2<kb;j2++) {
+            float rec = (float)(sigma * a * v[i2*kb+j2]);
+            int idx = (i*mb+i2)*K + (j*kb+j2);
+            double d = M[idx] - rec; num += d*d; den += (double)M[idx]*M[idx];
+        }
+    }
+    free(M4); free(u); free(v);
+    return den>0 ? sqrt(num/den) : 0;
+}
+
+/* Eye-driven projection demonstration on real IQ3_XXS weight (env-gated Q38_EYE_PROJECTION_DEMO).
+ * For one expert: golden full down·h, then a projection marking `coverage` of the output-row
+ * blocks via ludoshot_fold_geometry_q38 (row-major view on the production GGML weight), measure
+ * the data-reduction (marked bytes vs full), verify the marked rows bit-exact vs golden. Proves
+ * the fractal projection boost mechanism on real weight; a SEPARATE measurement — the decode's
+ * full residual (need[]=all) is untouched. */
+static void ludoshot_projection_demo(FractalCtx *fc, const float *x, double coverage) {
+    const int H = fc->H, I = fc->I;
+    const int64_t row_bytes = (fc->down.kind == Q38_WEIGHT_GGML)
+        ? gq_row_bytes(fc->down.gq_type, I) : (int64_t)I * (int64_t)sizeof(float);
+    if (row_bytes <= 0 || coverage <= 0 || coverage > 1) return;
+    float *g=(float*)malloc((size_t)I*sizeof(float)), *u=(float*)malloc((size_t)I*sizeof(float)),
+          *h=(float*)malloc((size_t)I*sizeof(float)), *yg=(float*)malloc((size_t)H*sizeof(float)),
+          *yp=(float*)malloc((size_t)H*sizeof(float));
+    if(!g||!u||!h||!yg||!yp){free(g);free(u);free(h);free(yg);free(yp);return;}
+    q38_weight_matmul(g,x,&fc->gate,1,H,I);
+    q38_weight_matmul(u,x,&fc->up,1,H,I);
+    for(int j=0;j<I;j++) h[j]=q38_silu(g[j])*u[j];
+    q38_weight_matmul(yg,h,&fc->down,1,I,H);                       /* golden: full down·h */
+    const int nb=16; int marked=(int)(nb*coverage); if(marked<1)marked=1;
+    int *need=(int*)malloc((size_t)marked*sizeof(int));
+    for(int i=0;i<marked;i++) need[i]=i;                           /* mark first `marked` blocks */
+    LudoGeometry geo=ludo_geometry_build(H,nb,need,marked,2);
+    free(need);
+    LudoShotNvmeMeter m={0}; memset(yp,0,(size_t)H*sizeof(float));
+    ludoshot_fold_geometry_q38(&geo,&fc->down,h,yp,&m);            /* projection: need[]<all */
+    int marked_rows=0; for(int c=0;c<geo.n_cells;c++) marked_rows+=geo.cells[c].r1-geo.cells[c].r0;
+    int exact=1;
+    for(int c=0;c<geo.n_cells;c++)
+        for(int r=geo.cells[c].r0;r<geo.cells[c].r1;r++)
+            if(memcmp(&yp[r],&yg[r],sizeof(float))){exact=0;break;}
+    long long full_bytes=(long long)H*row_bytes;
+    fprintf(stderr,"[eye-projection-demo] IQ3_XXS down·h coverage=%.2f marked %d/%d rows | moved %lld B vs full %lld B | data-reduction %.1f%% | marked-rows-bitexact=%s\n",
+            coverage,marked_rows,H,m.nvme_bytes_pulled,full_bytes,
+            100.0*(1.0-(double)m.nvme_bytes_pulled/(double)full_bytes),exact?"YES":"NO");
+    free(g);free(u);free(h);free(yg);free(yp);free(geo.cells);
+}
+
+/* Real-expert Kronecker viability demo (env-gated Q38_EYE_KRON_DECOMPOSE): dequantize a real IQ3
+ * expert gate (gq_dequant_row, bit-for-bit) + rank-1 Kronecker decompose + measure the
+ * reconstruction error — is the owner's ~150x compression viable on real weight, or is rank-1 too
+ * coarse (needing higher rank S = sum of more A(x)B terms)? Reports relerr + compression + verdict. */
+static void ludoshot_kron_decompose_demo(FractalCtx *fc) {
+    const int I = fc->gate.rows, H = fc->gate.cols;            /* gate [I=512, H=2048] */
+    if (fc->gate.kind != Q38_WEIGHT_GGML || I <= 0 || H <= 0) return;
+    const int64_t rb = gq_row_bytes(fc->gate.gq_type, H);
+    if (rb <= 0) return;
+    float *M = (float*)malloc((size_t)I * H * sizeof(float));
+    if (!M) return;
+    /* dequantize per the held layout: r16-interleaved types use gq_r16_dequant_row (whole weight +
+     * row index, handles the 16-row group layout); others use gq_dequant_row on the row slice.
+     * (gq_dequant_row on r16-interleaved bytes reads the wrong layout → nan/garbage.) */
+    const int is_r16 = gq_r16_base(fc->gate.gq_type) >= 0;
+    for (int r = 0; r < I; r++) {
+        if (is_r16)
+            gq_r16_dequant_row(fc->gate.gq_type, (const uint8_t*)fc->gate.data, r, M + (int64_t)r*H, H);
+        else
+            gq_dequant_row(fc->gate.gq_type, (const uint8_t*)fc->gate.data + (int64_t)r*rb, M + (int64_t)r*H, H);
+    }
+    const int ma=32, ka=64, mb=16, kb=32;                      /* A[32,64](x)B[16,32] = [512,2048] */
+    float *A=(float*)malloc(ma*ka*sizeof(float)), *B=(float*)malloc(mb*kb*sizeof(float));
+    double scale=0;
+    double err = ludo_kronecker_decompose(M, ma,ka,mb,kb, A,B,&scale);
+    long long full=(long long)I*H, corr=(long long)(ma*ka + mb*kb);
+    fprintf(stderr,"[eye-kron-decompose-demo] real IQ3 expert gate [%d,%d] rank-1 Kronecker A[%d,%d](x)B[%d,%d] | reconstruction relerr=%.4f | scale=%.4f | corr %lld elem vs full %lld elem (%.0fx) | rank-1 %s\n",
+            I,H,ma,ka,mb,kb,err,scale,corr,full,(double)full/(double)corr,
+            err<0.10 ? "VAILABLE (relerr<10%)" : "TOO COARSE (relerr>=10% — needs higher rank S)");
+    free(M); free(A); free(B);
+}
+
+int fractal_fold_weights(FractalCtx *fc, const float *x, float *y, int depth) {
+    if (!fc || !x || !y || depth < 0) return -1;
+    double _t0 = now_s();
+
+    /* The fold unfolds W·W on the weight blocks through the engine's own kernel:
+     * matmul = q38_weight_matmul (gq_matmul on the imported GGML blocks) — bit-exact
+     * with the engine reference plus the efficient kernels, not a naive double loop
+     * (that diverged in bits and was slower). Result-lending reuse is ship-without
+     * (cycle 2 §2). The down·h leg runs through the marked-geometry fractal fold below. */
+    int H = fc->H, I = fc->I;
+    /* eye-driven projection demonstration (Q38_EYE_PROJECTION_DEMO=<coverage>): once, on a real
+     * expert — measures the fractal projection data-reduction on production IQ3_XXS weight +
+     * verifies marked rows bit-exact. Separate from the decode's full residual (untouched). */
+    {
+        static int demo_done = 0;
+        const char *demo = getenv("Q38_EYE_PROJECTION_DEMO");
+        if (!demo_done && demo && *demo && strcmp(demo, "0") != 0) {
+            demo_done = 1;
+            ludoshot_projection_demo(fc, x, atof(demo));
+        }
+    }
+    {   /* real-expert Kronecker viability demo (Q38_EYE_KRON_DECOMPOSE=1): once, on a real expert */
+        static int kdemo_done = 0;
+        const char *kdemo = getenv("Q38_EYE_KRON_DECOMPOSE");
+        if (!kdemo_done && kdemo && *kdemo && strcmp(kdemo, "0") != 0) {
+            kdemo_done = 1;
+            ludoshot_kron_decompose_demo(fc);
+        }
+    }
+    float *g = (float*)malloc((size_t)I * sizeof(float));
+    float *u = (float*)malloc((size_t)I * sizeof(float));
+    float *h = (float*)malloc((size_t)I * sizeof(float));
+    if (!g || !u || !h) { free(g); free(u); free(h); return -1; }
+    q38_weight_matmul(g, x, &fc->gate, 1, H, I);     /* gate·x — engine kernel */
+    q38_weight_matmul(u, x, &fc->up,   1, H, I);     /* up·x   */
+    for (int j = 0; j < I; j++) h[j] = q38_silu(g[j]) * u[j];
+    /* down·h via the marked-geometry fractal fold — the geometric equation Wx = sum_{sigma in M}
+     * W_sigma x|_sigma. Default (Q38_EYE_NESTED_TOKS unset): full residual, need[]=all H rows,
+     * bit-exact == full matmul. Q38_EYE_NESTED_TOKS=<coverage 0..1>: eye-driven need[]<all — the
+     * nested recursion marks a coverage subset of output-row leaves and computes only those (the
+     * data-reduction decode-win path); unmarked leaves are zeroed, so the residual is the marked
+     * subset (the eye's projection decision). Measured for ACTUAL decode tok/s, not just ceiling. */
+    {
+        static double nested_cov = -1;
+        if (nested_cov < 0) { const char *e = getenv("Q38_EYE_NESTED_TOKS");
+            nested_cov = (e && *e && strcmp(e, "0")) ? atof(e) : 0; }
+        if (nested_cov > 0 && nested_cov <= 1) {
+            const int depth = 3, nleaves = 1 << depth;            /* 8 leaves of H/8 rows */
+            int marked = (int)(nested_cov * nleaves); if (marked < 1) marked = 1;
+            unsigned mark = 0; for (int i = 0; i < marked; i++) mark |= (1u << i);
+            memset(y, 0, (size_t)H * sizeof(float));              /* unmarked leaves zero */
+            LudoShotNvmeMeter nmeter = {0};
+            ludoshot_fold_nested(&fc->down, h, y, 0, H, depth, mark, &nmeter);
+        } else {
+            int need0 = 0;
+            LudoGeometry geo = ludo_geometry_build(H, 1, &need0, 1, 1);   /* one cell [0,H) */
+            LudoShotNvmeMeter fmeter = {0};
+            ludoshot_fold_geometry_q38(&geo, &fc->down, h, y, &fmeter);
+            free(geo.cells);
+        }
+    }
+
+    free(g); free(u); free(h);
+    g_q38_eye_fractal_ww++; g_q38_eye_fractal_sec += now_s()-_t0;
+    q38_eye_fractal_log();
+    return 1;
+}
+
+/* Bind a FractalCtx to the engine: pull the expert's blocks off NVMe into the RAM
+ * slot and fill fc (gate/up/down + gate_data fingerprint + dims). */
+static int q38_fractal_ctx_bind(Model *m, FractalCtx *fc, int layer, int expert) {
+    Slot *s = q38_expert_get(m, layer, expert);       /* NVMe→RAM: imported weight */
+    if (!s) return -1;
+    const Cfg *c = &m->c;
+    fc->layer = layer; fc->expert = expert;
+    fc->H = c->hidden; fc->I = c->inter;
+    fc->gate = s->gate; fc->up = s->up; fc->down = s->down;
+    fc->gate_data = (const float*)s->gate.data;
+    return 0;
+}
+
+/* env-gate + counter for the fractal call (Q38_EYE_FRACTAL=1 turns it on) */
+static int g_q38_eye_fractal=-1;
+static int q38_eye_fractal_on(void){
+    if(g_q38_eye_fractal<0){const char *e=getenv("Q38_EYE_FRACTAL");g_q38_eye_fractal=e&&e[0]=='1';}
+    return g_q38_eye_fractal;
 }
 
 typedef struct {
@@ -6250,6 +7011,7 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
         double top=0;for(int z=0;z<K;z++)top+=val[z];double den=c->norm_topk?top:all;
         for(int z=0;z<K;z++)gates[s*K+z]=(float)(val[z]/den);
         rt_route(layer,row0+s,ix,gates+(int64_t)s*K,K);
+        q38_eye_prefetch(m,layer,ix,K);   /* eye fractal: prefetch co-activated experts for this row */
     }
     /* the CUDA tier's residents of the row run on the device from here on (qt_take adds them
      * after the CPU's, as the loop does); the rest are this function's */
@@ -6314,9 +7076,28 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
             if(loaded){for(int j=j0;j<j1;j++)if(uniq[j]==idx[i])ex=slot[j];}
             else ex=q38_expert_get(m,layer,idx[i]);
             const float *xs=x+(int64_t)(i/K)*H;float *g=eg+(int64_t)p*I,*u=eu+(int64_t)p*I,*h=ehf+(int64_t)p*I;
-            q38_weight_matmul(g,xs,&ex->gate,1,H,I);q38_weight_matmul(u,xs,&ex->up,1,H,I);
-            for(int j=0;j<I;j++)h[j]=q38_silu(g[j])*u[j];
-            q38_weight_matmul(eo+(int64_t)p*H,h,&ex->down,1,I,H);
+            if(q38_eye_fractal_on()){
+                FractalCtx fc;
+                int r=(q38_fractal_ctx_bind(m,&fc,layer,idx[i])==0)
+                        ?fractal_fold_weights(&fc,xs,eo+(int64_t)p*H,1):-1;
+                if(r==1){
+                    if(g_q38_eye_fractal_ww==1)fprintf(stderr,
+                        "[eye-fractal] fold layer=%d expert=%d depth=1 y[0..2]=%.6f %.6f %.6f\n",
+                        layer,idx[i],eo[(int64_t)p*H],eo[(int64_t)p*H+1],eo[(int64_t)p*H+2]);
+                }else{
+                    /* fold/bind failed (e.g. malloc): fall back to the plain engine path so
+                     * eo is ALWAYS written — never a stale previous-expert row left in the
+                     * malloc-backed eo (COUPLE #176: a fold miss costs compute, never output) */
+                    Slot *fb=ex?ex:q38_expert_get(m,layer,idx[i]);
+                    if(fb){q38_weight_matmul(g,xs,&fb->gate,1,H,I);q38_weight_matmul(u,xs,&fb->up,1,H,I);
+                           for(int j=0;j<I;j++)h[j]=q38_silu(g[j])*u[j];
+                           q38_weight_matmul(eo+(int64_t)p*H,h,&fb->down,1,I,H);}
+                }
+            }else{
+                q38_weight_matmul(g,xs,&ex->gate,1,H,I);q38_weight_matmul(u,xs,&ex->up,1,H,I);
+                for(int j=0;j<I;j++)h[j]=q38_silu(g[j])*u[j];
+                q38_weight_matmul(eo+(int64_t)p*H,h,&ex->down,1,I,H);
+            }
         }
     } else {
         /* the inputs: f32 row pointers, or int8 per 32 once per row, gathered per assignment */
@@ -6443,6 +7224,7 @@ static void q38_moe_decode_ex(Model *m,Layer *l,int layer,const float *x,int S,f
         float route_gates[Q38_MAX_TOPK];
         for(int z=0;z<K;z++) route_gates[z]=(float)(val[z]/den);
         rt_route(layer,s,idx,route_gates,K); /* shared counts + post-normalization trace */
+        q38_eye_prefetch(m,layer,idx,K);   /* eye fractal: prefetch co-activated experts (decode_ex fallback) */
         if(g_q38_dump)q38_dump_add(layer,xs,idx,route_gates,K,H);
         /* Resident experts run on the GPU from here on (asynchronously); the
          * CPU only loads and computes the rest, in route order. The tier
@@ -6468,10 +7250,30 @@ static void q38_moe_decode_ex(Model *m,Layer *l,int layer,const float *x,int S,f
         for(int i=0;i<cpu_n;i++){
             int z=cpu_rank[i];
             Slot *ex=loaded_batch?selected[i]:q38_expert_get(m,layer,cpu_idx[i]);phase_started=now_s();
-            q38_weight_matmul(eg,xs,&ex->gate,1,H,I);q38_weight_matmul(eu,xs,&ex->up,1,H,I);
-            for(int j=0;j<I;j++)eh[j]=q38_silu(eg[j])*eu[j];
-            if(g_q38_act)q38_act_add(layer,cpu_idx[i],xs,eh,1);
-            q38_weight_matmul(eo,eh,&ex->down,1,I,H);
+            if(q38_eye_fractal_on()){
+                FractalCtx fc;
+                int r=(q38_fractal_ctx_bind(m,&fc,layer,cpu_idx[i])==0)
+                        ?fractal_fold_weights(&fc,xs,eo,1):-1;
+                if(r==1){
+                    if(g_q38_eye_fractal_ww==1)fprintf(stderr,
+                        "[eye-fractal] fold layer=%d expert=%d depth=1 y[0..2]=%.6f %.6f %.6f\n",
+                        layer,cpu_idx[i],eo[0],eo[1],eo[2]);
+                }else{
+                    /* fold/bind failed: plain engine path so eo is ALWAYS written — never a
+                     * stale previous-expert row (COUPLE #176). q38_act_add kept so the activity
+                     * tracker sees this expert exactly as the plain path below does. */
+                    Slot *fb=ex?ex:q38_expert_get(m,layer,cpu_idx[i]);
+                    if(fb){q38_weight_matmul(eg,xs,&fb->gate,1,H,I);q38_weight_matmul(eu,xs,&fb->up,1,H,I);
+                           for(int j=0;j<I;j++)eh[j]=q38_silu(eg[j])*eu[j];
+                           if(g_q38_act)q38_act_add(layer,cpu_idx[i],xs,eh,1);
+                           q38_weight_matmul(eo,eh,&fb->down,1,I,H);}
+                }
+            }else{
+                q38_weight_matmul(eg,xs,&ex->gate,1,H,I);q38_weight_matmul(eu,xs,&ex->up,1,H,I);
+                for(int j=0;j<I;j++)eh[j]=q38_silu(eg[j])*eu[j];
+                if(g_q38_act)q38_act_add(layer,cpu_idx[i],xs,eh,1);
+                q38_weight_matmul(eo,eh,&ex->down,1,I,H);
+            }
             if(vk){
                 memcpy(ebuf+(int64_t)z*H,eo,(size_t)H*sizeof(float));
                 q38_vk_note(layer,cpu_idx[i],ex);

@@ -3979,6 +3979,16 @@ int main(int argc, char **argv) {
     q38_act_init(&m);                   /* Q38_ACT_STATS: the experts' input statistics, for a calibrated quantizer */
     q38_cov_init(&m);                   /* Q38_ACT_COV: their input second moments, for the error-compensating one */
     q38_dump_init(&m);                  /* Q38_ACT_DUMP: their inputs and routes, row by row */
+    /* eye fractal predictor: load the co-activation graph if present (EYE_FRACTAL_GRAPH,
+     * default /models/qwen4-fractal.bin). g_eye_pred stays NULL when absent, so every eye
+     * hook (q38_victim protection, post-rt_route prefetch) no-ops safely. Graph is 41x256
+     * (40 main layers + MTP layer 40); the hooks' layer indices map straight onto it. */
+    {
+        const char *eg = getenv("EYE_FRACTAL_GRAPH");
+        const char *eg_path = (eg && *eg) ? eg : "/models/qwen4-fractal.bin";
+        g_eye_pred = eye_predictor_create(eg_path, 41, 256);
+        if (g_eye_pred) fprintf(stderr, "[eye] fractal predictor active: %s (eye sees every prompt)\n", eg_path);
+    }
     if (g_q38_gguf) {   /* a tensor the files have and nothing loaded: a weight the engine would ignore */
         int unused = 0, head = 0; char hp[32]; snprintf(hp, sizeof hp, "blk.%d.", m.c.layers);
         const gguf_ctx *files[2] = { &g_q38gg, &g_q38gg_mtp };

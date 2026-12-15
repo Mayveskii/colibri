@@ -1953,8 +1953,10 @@ ifneq ($(EXE),)
 .PHONY: qwen38
 qwen38: qwen38$(EXE)
 endif
-qwen38$(EXE): qwen38.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) $(CHAIN_METAL_OBJ) $(QWEN38_METAL_OBJ) .build-config
-	$(CC) $(QWEN36_CFLAGS) $(CHAIN_METAL_CFLAGS) $(QWEN38_METAL_CFLAGS) qwen38.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) $(CHAIN_METAL_OBJ) $(QWEN38_METAL_OBJ) -o qwen38$(EXE) $(QWEN36_LDFLAGS)
+eye.o: eye.c eye.h eye_contract.h
+	$(CC) $(QWEN36_CFLAGS) -c eye.c -o eye.o
+qwen38$(EXE): qwen38.c eye.o $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) $(CHAIN_METAL_OBJ) $(QWEN38_METAL_OBJ) .build-config
+	$(CC) $(QWEN36_CFLAGS) $(CHAIN_METAL_CFLAGS) $(QWEN38_METAL_CFLAGS) qwen38.c eye.o $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) $(CHAIN_METAL_OBJ) $(QWEN38_METAL_OBJ) -o qwen38$(EXE) $(QWEN36_LDFLAGS)
 
 .PHONY: qwen38-tiny-generate qwen38-tiny-check
 qwen38-tiny-generate:
@@ -2629,6 +2631,59 @@ tests/test_qwen38_igpu_defaults$(EXE): tests/test_qwen38_igpu_defaults.c qwen38.
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
 tests/test_qwen38_cache_grow_floor$(EXE): tests/test_qwen38_cache_grow_floor.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+# LudoShot fractal-fold gate (depth-invariance + bit-exact vs engine kernel + mutation
+# suite that must fail). Gate per Makefile:538-551 convention — the rule IS the gate.
+# No eye.o: fractal_fold_weights computes through the engine kernel only (lending is
+# ship-without), and the eye-predictor symbols are weak (eye_contract.h), so the test
+# links without the eye module.
+tests/test_ludoshot_depth$(EXE): tests/test_ludoshot_depth.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+# LudoShot mask-extract data-reduction gate (RED-first: mask-extract moves only the
+# masked interval, not the full matrix — the x2 source is data reduction, orthogonal to
+# DDR bus width). Gate per Makefile:538-551 convention — the rule IS the gate.
+tests/test_ludoshot_maskextract$(EXE): tests/test_ludoshot_maskextract.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+# LudoShot fractal data-reduction fold gate (RED-first: fold extracts only mask-selected
+# output rows -> fewer weight bytes cross NVMe, bit-exact via the engine kernel). Gate per
+# Makefile:538-551 convention — the rule IS the gate.
+tests/test_ludoshot_fold_extract$(EXE): tests/test_ludoshot_fold_extract.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+# LudoShot NVMe-resident joint marked-geometry compute gate (RED-first: pull only the marked
+# output-row blocks from an on-disk weight source + matmul, no full-weight RAM load). Gate per
+# Makefile:538-551 convention — the rule IS the gate.
+tests/test_ludoshot_fold_nvme$(EXE): tests/test_ludoshot_fold_nvme.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+# LudoShot marked-geometry joint compute gate (RED-first: LudoGeometry marks the needed
+# output-row cells; fold pulls+matmuls only those on demand, bit-exact + bytes measured).
+# Gate per Makefile:538-551 convention — the rule IS the gate.
+tests/test_ludoshot_geometry$(EXE): tests/test_ludoshot_geometry.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+# LudoShot Q38Weight marked-geometry fold gate (RED-first: engine-ready projection primitive,
+# view-based F32, bit-exact + bytes measured). Gate per Makefile:538-551 convention.
+tests/test_ludoshot_geometry_q38$(EXE): tests/test_ludoshot_geometry_q38.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+# LudoShot Kronecker-decomposition fractal geometry gate (RED-first: We = W_shared + sum A(x)B,
+# decomposition compute bit-exact vs explicit full weight + storage data-reduction). Gate per
+# Makefile:538-551 convention — the rule IS the gate.
+tests/test_ludoshot_kronecker$(EXE): tests/test_ludoshot_kronecker.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+# LudoShot Kronecker DECOMPOSITION gate (RED-first: recover A(x)B from a full weight via reshape +
+# rank-1 SVD, the inverse of ludo_kronecker_fold — validates the compression on real weight).
+tests/test_ludoshot_kronecker_decompose$(EXE): tests/test_ludoshot_kronecker_decompose.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+# LudoShot NESTED recursion gate (RED-first: depth-d recursive fold/mark/unfold of the output-row
+# axis, marked subset = data-reduction, bit-exact engine-kernel leaf).
+tests/test_ludoshot_nested$(EXE): tests/test_ludoshot_nested.c qwen38.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
 tests/test_qwen38_serve_framing$(EXE): tests/test_qwen38_serve_framing.c qwen38.c $(VK_OBJ)
